@@ -43,9 +43,10 @@ SOURCES = [
 EXCLUDE_WORDS = ["할인", "이벤트", "웨비나"]   # 제목에 이 단어가 들어 있으면 뺀다
 
 BATCH = 40          # 예선에서 한 번에 비교할 기사 수
-PASS = 8            # 예선 묶음마다 통과시킬 기사 수
-FINAL_POOL = 8      # 본선에서 먼저 고를 건수. 같은 사건을 뺀 뒤 TARGET건만 남긴다
+FINAL_POOL = 10     # 본선에서 먼저 고를 건수. 같은 사건과 소스 초과분을 뺀 뒤 TARGET건만 남긴다
 TARGET = 5          # 최종으로 고를 기사 수
+SURVIVE_PER_SOURCE = 4   # 예선은 소스별로 치르고, 소스마다 이만큼만 본선에 올린다
+FINAL_PER_SOURCE = 2     # 최종 기사 중 한 소스에서 나올 수 있는 최대 건수
 
 # 무엇을 중요하게 볼지 정하는 기준. 예선과 본선이 같은 기준을 쓴다
 CRITERIA = ("독자는 AI를 실제 제품에 붙이는 국내 개발팀입니다.\n"
@@ -276,19 +277,32 @@ def ask_ranked(items, n):
     return [(items[p.index], p.event) for p in out.picks if 0 <= p.index < len(items)][:n]
 
 
-def drop_same_event(ranked, target):
-    """event가 같은 기사는 앞에 나온 하나만 남기고 target건까지 고른다. (남은 기사, 뺀 기사)를 돌려준다."""
-    kept, dropped, seen = [], [], set()
+def drop_same_event(ranked, target, max_per_source=None):
+    """event가 같은 기사와 한 소스에서 너무 많은 기사를 빼고 target건까지 고른다.
+    (남은 기사, 같은 사건이라 뺀 기사, 소스 제한으로 뺀 기사)를 돌려준다."""
+    kept, same_event, over_cap, seen, count = [], [], [], set(), {}
     for it, event in ranked:
         key = event.strip().lower()
         if key in seen:
-            dropped.append(it)
+            same_event.append(it)
+            continue
+        if max_per_source is not None and count.get(it["source"], 0) >= max_per_source:
+            over_cap.append(it)
             continue
         seen.add(key)
+        count[it["source"]] = count.get(it["source"], 0) + 1
         kept.append(it)
         if len(kept) == target:
             break
-    return kept, dropped
+    return kept, same_event, over_cap
+
+
+def source_counts(items):
+    """소스별 건수를 '소스 건수' 형태의 글로 만든다. 많은 순서로 나열한다."""
+    counts = {}
+    for it in items:
+        counts[it["source"]] = counts.get(it["source"], 0) + 1
+    return " · ".join(f"{k} {v}" for k, v in sorted(counts.items(), key=lambda x: -x[1])) or "없음"
 
 
 def select(s: dict) -> dict:
@@ -296,17 +310,28 @@ def select(s: dict) -> dict:
     if not items:                                  # 모은 기사가 없으면 LLM을 부르지 않는다
         return {"picked": [], "log": ["② 선별   0건"]}
 
-    # 예선: 40건씩 잘라 묶음마다 8건을 남긴다
+    # 예선: 소스별로 따로 치러서 한 소스가 본선을 차지하지 못하게 한다
+    # 한 소스의 기사가 40건을 넘으면 40건씩 잘라 묶음마다 비교한다
+    by_source = {}
+    for it in items:
+        by_source.setdefault(it["source"], []).append(it)
     survivors = []
-    for i in range(0, len(items), BATCH):
-        survivors += ask_picks(items[i:i + BATCH], PASS)
+    for group in by_source.values():
+        for i in range(0, len(group), BATCH):
+            chunk = group[i:i + BATCH]
+            # 소스당 통과 건수보다 적으면 비교할 필요 없이 모두 올린다 (LLM을 부르지 않는다)
+            survivors += chunk if len(chunk) <= SURVIVE_PER_SOURCE else ask_picks(chunk, SURVIVE_PER_SOURCE)
 
-    # 본선: 8건을 고르게 하고, 코드로 같은 사건을 걸러 5건을 만든다
-    finals, dropped = drop_same_event(ask_ranked(survivors, FINAL_POOL), TARGET)
+    # 본선: 후보를 넉넉히 고르게 하고, 코드로 같은 사건과 소스 초과분을 걸러 5건을 만든다
+    finals, same_event, over_cap = drop_same_event(
+        ask_ranked(survivors, FINAL_POOL), TARGET, max_per_source=FINAL_PER_SOURCE)
 
     log = [f"② 선별   {len(items)} → 예선 {len(survivors)} → 본선 후보 {FINAL_POOL} → {len(finals)}건"
-           f" · 중복 제외 {len(dropped)}건"]
-    log += [f"   중복 제외 [{d['source']}] {d['title']}" for d in dropped]
+           f" · 중복 제외 {len(same_event)}건 · 소스 제한 제외 {len(over_cap)}건",
+           f"   소스별  수집 [{source_counts(items)}] → 예선 [{source_counts(survivors)}]"
+           f" → 최종 [{source_counts(finals)}]"]
+    log += [f"   중복 제외 [{d['source']}] {d['title']}" for d in same_event]
+    log += [f"   소스 제한 제외 [{d['source']}] {d['title']}" for d in over_cap]
     return {"picked": finals, "log": log}
 
 
