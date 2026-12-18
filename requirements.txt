@@ -1,0 +1,5 @@
+langgraph>=1.2,<2
+openai>=2.54,<3
+pydantic>=2.14,<3
+requests>=2.34,<3
+feedparser>=6.0,<7
