@@ -57,11 +57,28 @@ CRITERIA = ("독자는 AI를 실제 제품에 붙이는 국내 개발팀입니�
 WRITER = ("당신은 국내 개발팀을 위한 AI 뉴스레터 기자입니다.\n"
           "아래 기사의 제목과 요약만 읽고 헤드라인, 요약, 왜 중요한지를 쓰세요.\n"
           "요약에 없는 숫자, 이름, 날짜, 사실은 쓰지 마세요.\n"
-          "'주목된다', '기대를 모은다' 같은 기자체 표현은 쓰지 마세요.")
+          "'주목된다', '기대를 모은다' 같은 기자체 표현은 쓰지 마세요.\n"
+          "headline은 20자 내외로 핵심만 쓰고, 30자를 넘기지 마세요.\n"
+          "why에는 요약에 나온 구체적인 숫자, 기능, 정책, 제품 이름 중 하나 이상을 넣고, "
+          "독자가 확인하거나 바꿀 일을 쓰세요. "
+          "'국내 개발팀에게는'으로 시작하거나 '중요한 영향', '중요한 참고'처럼 "
+          "어느 기사에나 붙는 문장은 쓰지 마세요.")
 
 MIN_HANGUL = 0.3    # 글자 중 한글이 이 비율보다 적으면 한국어가 아니라고 본다
-KO_NOTE = ("\n\n[주의] 이전 답은 한국어가 아니었습니다. "
-           "headline, summary, why를 모두 반드시 한국어로 다시 쓰세요.")
+HEADLINE_MAX = 30   # 헤드라인이 이 글자 수를 넘으면 짧게 다시 쓰게 한다
+
+# 어느 기사에나 붙는 why의 흔한 표현. 이 표현이 들어 있거나 '국내 개발팀'으로 시작하면 일반론으로 본다
+GENERIC_WHY = ["중요한 영향", "중요한 참고", "중요한 기술적", "중요한 신호", "중요한 변화",
+               "기회를 제공", "참고가 된다", "참고 자료", "가능성이 높아졌다"]
+
+# 문제 종류 → (로그에 쓸 이름, 다시 쓸 때 덧붙일 말)
+REWRITE_NOTES = {
+    "ko":       ("한국어", "headline, summary, why를 모두 반드시 한국어로 쓰세요."),
+    "headline": ("헤드라인 길이", f"headline이 너무 깁니다. {HEADLINE_MAX}자 이내로 핵심만 짧게 쓰세요."),
+    "why":      ("why 일반론", "why가 어느 기사에나 붙는 일반론입니다. 요약에 나온 구체적인 숫자, 기능, 정책, "
+                              "제품 이름을 하나 이상 넣고 독자가 확인하거나 바꿀 일을 쓰세요. "
+                              "'국내 개발팀에게는'으로 시작하지 말고 '중요한 영향', '중요한 참고' 같은 표현도 쓰지 마세요."),
+}
 
 CHECKER = ("뉴스 브리핑이 받은 요약에서 뒷받침되는지 판정하세요.\n"
            "- 헤드라인과 요약: 받은 요약에 있는 내용만 담아야 합니다.\n"
@@ -258,6 +275,33 @@ def ask_ranked(items, n):
     return [(items[p.index], p.event, p.reason) for p in out.picks if 0 <= p.index < len(items)][:n]
 
 
+class SameEvent(BaseModel):
+    groups: list[list[int]] = Field(
+        description="같은 소식을 다루는 기사 번호끼리 묶은 목록. 겹치는 기사가 없으면 빈 목록")
+
+
+def find_duplicates(items):
+    """후보 목록에서 같은 소식을 다루는 기사를 찾는다. 묶음마다 앞 번호(= 더 중요하게 고른 기사)만
+    남기고, 나머지 기사의 번호를 집합으로 돌려준다."""
+    if len(items) < 2:
+        return set()
+    listing = "\n".join(f"{i}. [{it['source']}] {it['title']} | {it['summary'][:100]}"
+                        for i, it in enumerate(items))
+    out = client.chat.completions.parse(
+        model=MODEL, temperature=0,
+        messages=[{"role": "system", "content":
+                   "아래 기사 중 같은 소식을 다루는 기사끼리 묶으세요. 같은 회사의 같은 발표나 같은 날의 같은 "
+                   "업데이트, 같은 정책 변경, 같은 사건은 매체와 언어가 달라도 같은 소식입니다. "
+                   "주제만 비슷하고 소식이 다르면 묶지 마세요. 겹치는 기사가 없으면 groups를 빈 목록으로 답하세요."},
+                  {"role": "user", "content": listing}],
+        response_format=SameEvent).choices[0].message.parsed
+    dup = set()
+    for g in out.groups:
+        ids = sorted({i for i in g if 0 <= i < len(items)})   # 목록에 없는 번호는 무시한다
+        dup.update(ids[1:])                                   # 묶음에서 가장 앞선 기사만 남긴다
+    return dup
+
+
 def drop_same_event(ranked, target, max_per_source=None):
     """event가 같은 기사와 한 소스에서 너무 많은 기사를 빼고 target건까지 고른다.
     (남은 기사, 같은 사건이라 뺀 기사, 소스 제한으로 뺀 기사)를 돌려준다."""
@@ -305,18 +349,31 @@ def select(s: dict) -> dict:
 
     # 본선: 후보를 넉넉히 고르게 하고, 코드로 같은 사건과 소스 초과분을 걸러 5건을 만든다
     ranked = ask_ranked(survivors, FINAL_POOL)
-    finals, same_event, over_cap = drop_same_event(ranked, TARGET, max_per_source=FINAL_PER_SOURCE)
     # 본선에서 모델이 적은 '고른 이유'. 로그에 남기려고 기사 주소를 열쇠로 모아 둔다
     reasons = {it["url"]: reason for it, _event, reason in ranked}
 
+    # 같은 소식을 다룬 기사는 모델에게 한 번 더 묻는다. 사건 이름이 달라도 잡기 위해서다
+    check_note = []
+    try:
+        dup_idx = find_duplicates([it for it, _event, _reason in ranked])
+    except Exception as ex:                    # 검사가 실패해도 선별은 계속하되, 실패했다고 로그에 남긴다
+        dup_idx = set()
+        check_note = [f"   같은 소식 검사 실패 · {type(ex).__name__}"]
+    same_story = [ranked[i][0] for i in sorted(dup_idx)]
+    ranked = [r for i, r in enumerate(ranked) if i not in dup_idx]
+
+    finals, same_event, over_cap = drop_same_event(ranked, TARGET, max_per_source=FINAL_PER_SOURCE)
+
     log = [f"② 선별   {len(items)} → 예선 {len(survivors)} → 본선 후보 {FINAL_POOL} → {len(finals)}건"
-           f" · 중복 제외 {len(same_event)}건 · 소스 제한 제외 {len(over_cap)}건",
+           f" · 중복 제외 {len(same_story) + len(same_event)}건 · 소스 제한 제외 {len(over_cap)}건",
            f"   소스별  수집 [{source_counts(items)}] → 예선 [{source_counts(survivors)}]"
            f" → 최종 [{source_counts(finals)}]"]
     # 최종으로 뽑힌 기사마다 본선의 선택 이유를 남긴다 (중요한 순서대로)
     log += [f"   선택 {i}. [{d['source']}] {d['title']} — {reasons.get(d['url'], '')}"
             for i, d in enumerate(finals, 1)]
-    log += [f"   중복 제외 [{d['source']}] {d['title']}" for d in same_event]
+    log += check_note
+    log += [f"   중복 제외(같은 소식) [{d['source']}] {d['title']}" for d in same_story]
+    log += [f"   중복 제외(같은 사건 이름) [{d['source']}] {d['title']}" for d in same_event]
     log += [f"   소스 제한 제외 [{d['source']}] {d['title']}" for d in over_cap]
     return {"picked": finals, "log": log}
 
@@ -324,9 +381,10 @@ def select(s: dict) -> dict:
 # ── ③ 작성 ────────────────────────────────────────────────────────────
 
 class Draft(BaseModel):
-    headline: str = Field(description="20자 내외의 한국어 헤드라인")
+    headline: str = Field(description="20자 내외의 한국어 헤드라인. 30자를 넘기지 않는다")
     summary:  str = Field(description="받은 요약의 내용을 한국어 한두 문장으로. ~합니다체, 과장 없이 건조하게")
-    why:      str = Field(description="국내 개발팀에게 왜 중요한지 한국어 한 문장")
+    why:      str = Field(description="받은 요약에 나온 구체적인 숫자, 기능, 정책, 제품 이름과 연결해 "
+                                      "독자가 확인하거나 바꿀 일을 한국어 한 문장으로. 어느 기사에나 붙는 일반론은 쓰지 않는다")
 
 
 def draft(title, given, note=""):
@@ -351,13 +409,35 @@ def is_korean(d):
     return hangul_ratio(d.headline) >= MIN_HANGUL and hangul_ratio(d.summary) >= MIN_HANGUL
 
 
+def is_generic_why(why):
+    """why가 어느 기사에나 붙는 일반론인지 확인한다. '국내 개발팀'으로 시작하거나 흔한 표현이 들어 있으면 그렇다고 본다."""
+    why = why.strip()
+    return why.startswith("국내 개발팀") or any(p in why for p in GENERIC_WHY)
+
+
+def draft_problems(d):
+    """브리핑에서 코드로 확인할 수 있는 문제를 찾아 REWRITE_NOTES의 열쇠 목록으로 돌려준다."""
+    problems = []
+    if not is_korean(d):
+        problems.append("ko")
+    if len(d.headline) > HEADLINE_MAX:
+        problems.append("headline")
+    if is_generic_why(d.why):
+        problems.append("why")
+    return problems
+
+
 def draft_ko(title, given):
-    """브리핑을 쓰고, 한국어가 아니면 한 번만 다시 요청한다. (브리핑, 재요청 여부, 재요청 후에도 실패 여부)."""
+    """브리핑을 쓰고, 문제가 있으면 모아서 딱 한 번만 다시 요청한다.
+    (브리핑, 재요청한 문제 목록, 재요청 후에도 남은 문제 목록)을 돌려준다."""
     d = draft(title, given)
-    if is_korean(d):
-        return d, False, False
-    d = draft(title, given, note=KO_NOTE)       # 재요청은 딱 한 번
-    return d, True, not is_korean(d)
+    problems = draft_problems(d)
+    if not problems:
+        return d, [], []
+    note = "\n\n[주의] 이전 답에 문제가 있었습니다. 아래를 지켜서 다시 쓰세요.\n" + \
+           "\n".join(f"- {REWRITE_NOTES[p][1]}" for p in problems)
+    d = draft(title, given, note=note)          # 재요청은 딱 한 번. 반복문이 없다
+    return d, problems, draft_problems(d)
 
 
 # report 하나가 받는 입력. 전체 State가 아니라 기사 한 건만 받는다
@@ -382,7 +462,9 @@ def report(s: ReportIn) -> dict:
     d, retried, still_bad = draft_ko(it["title"], given)
     note = ""
     if retried:
-        note = " · 한국어로 재요청" + (" 후에도 한국어 아님" if still_bad else "")
+        note = " · 재요청(" + "·".join(REWRITE_NOTES[p][0] for p in retried) + ")"
+        if still_bad:
+            note += " 후에도 남음(" + "·".join(REWRITE_NOTES[p][0] for p in still_bad) + ")"
     # summary 칸은 새로 쓴 한국어 요약으로 바뀌므로, 검수에 쓸 받은 요약은 given에 따로 남긴다
     return {"drafted": [{**it, "given": given, **d.model_dump()}],
             "log": [f"③ 작성   {it['source']} · 요약 {len(given)}자{note}"]}
@@ -418,6 +500,15 @@ def rewrite(d, problems):
         response_format=Draft).choices[0].message.parsed
 
 
+def repeated_openers(items, n=6):
+    """why의 첫 n글자가 같은 카드가 둘 이상이면 (첫머리, 건수) 목록으로 돌려준다."""
+    counts = {}
+    for d in items:
+        key = d["why"].strip()[:n]
+        counts[key] = counts.get(key, 0) + 1
+    return [(k, c) for k, c in counts.items() if c >= 2]
+
+
 def verify(s: dict) -> dict:
     kept, details, fixed = [], [], 0
     for d in s["drafted"]:
@@ -435,6 +526,10 @@ def verify(s: dict) -> dict:
             details.append(f"   재작성 통과 {d['source']} · {new['headline']}")
         else:                                          # 4) 또 떨어지면 버린다
             details.append(f"   재작성 후에도 불합격 {d['source']} · {d['headline']} · {v2.problems}")
+
+    # 카드마다 why의 첫머리가 같으면 같은 틀로 찍어 낸 문장이라는 뜻이므로 경고만 남긴다
+    for opener, n in repeated_openers(kept):
+        details.append(f"   주의 why 시작이 같은 카드 {n}건 · '{opener}'")
 
     head = f"④ 검수   {len(s['drafted'])} → {len(kept)}건 · 재작성 통과 {fixed}건"
     return {"verified": kept, "log": [head] + details}
