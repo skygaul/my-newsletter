@@ -6,7 +6,6 @@
   DRY_RUN              "0"일 때만 실제로 보낸다. 설정하지 않으면 보내지 않는다
 """
 import json
-import math
 import operator
 import os
 import re
@@ -82,7 +81,6 @@ SOURCE_COLORS = {
     "The Verge":  0x7B2FF7,
     "AI타임스":    0xE53935,
     "HF Papers":  0xFFB400,
-    "dev.to":     0x3B49DF,
 }
 DEFAULT_COLOR = 0x99AAB5                 # 목록에 없는 소스는 회색
 HEADER_COLOR = 0x2B2D31                  # 머리말 카드는 어두운 회색
@@ -183,26 +181,8 @@ def from_hf_papers(hours, min_upvotes=10):
     return items
 
 
-def from_devto(hours, min_reactions=20):
-    """dev.to(Forem) 공개 API에서 반응을 많이 받은 개발 글을 가져온다."""
-    r = requests.get("https://dev.to/api/articles", timeout=20,
-                     headers={**UA, "Accept": "application/vnd.forem.api-v1+json"},
-                     params={"top": max(1, math.ceil(hours / 24)), "per_page": 50})
-    r.raise_for_status()
-
-    cutoff = datetime.now(timezone.utc) - timedelta(hours=hours)
-    items = []
-    for a in r.json():
-        at = datetime.fromisoformat(a["published_timestamp"].replace("Z", "+00:00"))
-        if at < cutoff or a.get("positive_reactions_count", 0) < min_reactions:
-            continue
-        items.append({"title": a["title"], "url": a["url"], "source": "dev.to",
-                      "at": at, "summary": (a.get("description") or "")[:1000]})
-    return items
-
-
 # 이름과 함수를 짝지어 둔다. 다른 API를 더할 때는 여기에 한 줄을 추가한다
-API_SOURCES = [("HF Papers", from_hf_papers), ("dev.to", from_devto)]
+API_SOURCES = [("HF Papers", from_hf_papers)]
 
 
 def drop_promo(items):
@@ -274,14 +254,15 @@ def ask_ranked(items, n):
                    "같은 사건이면 반드시 같은 이름을 쓰세요."},
                   {"role": "user", "content": listing}],
         response_format=Shortlist).choices[0].message.parsed
-    return [(items[p.index], p.event) for p in out.picks if 0 <= p.index < len(items)][:n]
+    # (기사, 사건 이름, 고른 이유) 세 값을 중요한 순서대로 돌려준다
+    return [(items[p.index], p.event, p.reason) for p in out.picks if 0 <= p.index < len(items)][:n]
 
 
 def drop_same_event(ranked, target, max_per_source=None):
     """event가 같은 기사와 한 소스에서 너무 많은 기사를 빼고 target건까지 고른다.
     (남은 기사, 같은 사건이라 뺀 기사, 소스 제한으로 뺀 기사)를 돌려준다."""
     kept, same_event, over_cap, seen, count = [], [], [], set(), {}
-    for it, event in ranked:
+    for it, event, _reason in ranked:
         key = event.strip().lower()
         if key in seen:
             same_event.append(it)
@@ -323,13 +304,18 @@ def select(s: dict) -> dict:
             survivors += chunk if len(chunk) <= SURVIVE_PER_SOURCE else ask_picks(chunk, SURVIVE_PER_SOURCE)
 
     # 본선: 후보를 넉넉히 고르게 하고, 코드로 같은 사건과 소스 초과분을 걸러 5건을 만든다
-    finals, same_event, over_cap = drop_same_event(
-        ask_ranked(survivors, FINAL_POOL), TARGET, max_per_source=FINAL_PER_SOURCE)
+    ranked = ask_ranked(survivors, FINAL_POOL)
+    finals, same_event, over_cap = drop_same_event(ranked, TARGET, max_per_source=FINAL_PER_SOURCE)
+    # 본선에서 모델이 적은 '고른 이유'. 로그에 남기려고 기사 주소를 열쇠로 모아 둔다
+    reasons = {it["url"]: reason for it, _event, reason in ranked}
 
     log = [f"② 선별   {len(items)} → 예선 {len(survivors)} → 본선 후보 {FINAL_POOL} → {len(finals)}건"
            f" · 중복 제외 {len(same_event)}건 · 소스 제한 제외 {len(over_cap)}건",
            f"   소스별  수집 [{source_counts(items)}] → 예선 [{source_counts(survivors)}]"
            f" → 최종 [{source_counts(finals)}]"]
+    # 최종으로 뽑힌 기사마다 본선의 선택 이유를 남긴다 (중요한 순서대로)
+    log += [f"   선택 {i}. [{d['source']}] {d['title']} — {reasons.get(d['url'], '')}"
+            for i, d in enumerate(finals, 1)]
     log += [f"   중복 제외 [{d['source']}] {d['title']}" for d in same_event]
     log += [f"   소스 제한 제외 [{d['source']}] {d['title']}" for d in over_cap]
     return {"picked": finals, "log": log}
